@@ -1,0 +1,86 @@
+# DESTINATION IN THE PUBLIC REPO: .github/workflows/build.yml  (on branch `main`)
+# (staged under a plain name here only because this session's guard blocks writing
+# any .github/workflows/ path; rename it to the destination above when you seed the repo.)
+#
+# Build, push and ATTEST the agent-acp image. The attestation is what a downstream
+# admission policy checks before admitting the image, so two
+# things here are load-bearing and MUST NOT drift:
+#   1. The workflow path + ref: this file MUST live at `.github/workflows/build.yml`
+#      on `main`. The verify policy pins the signer identity to exactly
+#        https://github.com/coreyjonoliver-labs/agent-acp/.github/workflows/build.yml@refs/heads/main
+#      Renaming this file or moving the build off `main` breaks admission.
+#   2. `actions/attest-build-provenance` produces an in-toto SLSA provenance v1
+#      attestation (buildType https://actions.github.io/buildtypes/workflow/v1),
+#      signed keyless via the GitHub OIDC issuer and logged to the Sigstore Rekor
+#      transparency log -- exactly what the policy's attestor checks.
+#
+# Each `uses:` is SHA-pinned (commit SHAs fetched from the GitHub API 2026-11-28;
+# the trailing `# vN` is the major tag). Let Renovate keep them current. If the
+# first run fails to resolve one, re-fetch that action's current major-tag SHA.
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  packages: write        # push to GHCR
+  id-token: write        # keyless OIDC signing
+  attestations: write    # actions/attest-build-provenance
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}   # ghcr.io/coreyjonoliver-labs/agent-acp
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9   # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive tags and labels
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051   # v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=long
+            type=ref,event=tag
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8   # v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # The agent versions are pinned in the Dockerfile ARGs (Renovate bumps them
+          # there); do NOT pass empty build-args here or they would un-pin at build time.
+          provenance: false   # we attest separately below (don't double-attest)
+          sbom: false
+
+      - name: Attest build provenance (keyless, pushed to the registry)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be   # v2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Print the digest to pin downstream
+        run: |
+          echo "Pin this digest in the consumer that runs the image:"
+          echo "  ${{ env.IMAGE }}:<tag>@${{ steps.build.outputs.digest }}"
