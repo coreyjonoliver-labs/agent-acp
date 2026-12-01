@@ -42,9 +42,9 @@ Modes (pick at most one flag):
     slow handshake is closed. With a token, an AUTHENTICATED client may take
     over from the attached one (which is disconnected), so a stuck or leaked
     connection can't lock the orchestrator out. At most 16 handshakes (4 per
-    source address) are pending; the oldest is evicted for a newcomer. A
-    failed handshake waits 1 s before closing. The token must be 32..4096
-    bytes. It travels in cleartext (this guards a private network; it is not
+    source address) are pending; the oldest is evicted for a newcomer, and
+    handshake threads are hard-capped at 32. The token must be 32..4096
+    bytes, so online guessing is hopeless. It travels in cleartext (this guards a private network; it is not
     TLS), and the agent runs as the same uid, so it can read the token file.
     Without --token-file the shim does not authenticate and never allows
     takeover. Either way, keep the port reachable only by the orchestrator.
@@ -264,7 +264,7 @@ class Hub:
     # -- attach / detach ------------------------------------------------------
     def attach(self, client):
         with self.cond:
-            if self.client is not None or self.agent_eof:
+            if self.client is not None or self.agent_eof or client.dead:
                 return False
             self.client = client
             return True
@@ -483,11 +483,12 @@ def serve_client(hub, client, pump, args):
         log(f"client {client.peer} detached; agent keeps running")
 
 
-MAX_PENDING_AUTH = 16   # concurrent unauthenticated connections (one thread each)
+MAX_PENDING_AUTH = 16   # handshakes still reading their token line
 MAX_PENDING_PER_IP = 4  # of those, from a single source address
+MAX_AUTH_THREADS = 32   # hard cap on handshake threads alive at once (incl.
+                        # evicted ones winding down and ones awaiting attach)
 MAX_TOKEN_LINE = 4098   # fixed cap (not the token's length: no length oracle)
-MIN_TOKEN_BYTES = 32
-AUTH_FAIL_DELAY = 1.0   # seconds a failed handshake waits before closing
+MIN_TOKEN_BYTES = 32    # long enough that online guessing is hopeless
 TAKEOVER_WAIT = 5.0     # seconds to wait for a replaced client to let go
 
 
@@ -516,17 +517,24 @@ noisy_log = RateLimitedLog()
 
 
 class PendingAuth:
-    """Connections still in the handshake. When full, the OLDEST pending one
-    (per source address first, then overall) is evicted rather than refusing
-    the newcomer, so silent connections can't lock the orchestrator out."""
+    """Bounds the handshake threads. `queue` holds handshakes still reading
+    their token line; when full, the OLDEST (per source address first, then
+    overall) is evicted rather than refusing the newcomer, so a few silent
+    connections can't lock the orchestrator out. `live` counts every handshake
+    thread until it ends, evicted ones included, and is hard-capped, so eviction
+    churn can never grow threads or sockets without bound."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.queue = collections.deque()
+        self.live = 0
 
     def add(self, client):
+        """Admit a handshake (False: at the hard cap, refuse it)."""
         ip = client.peer[0] if isinstance(client.peer, tuple) else client.peer
         with self.lock:
+            if self.live >= MAX_AUTH_THREADS:
+                return False
             same = [c for c in self.queue if c.peer[0] == ip]
             if len(same) >= MAX_PENDING_PER_IP:
                 victim = same[0]
@@ -536,16 +544,24 @@ class PendingAuth:
                 victim = None
             if victim is not None:
                 self.queue.remove(victim)
-                victim.kill()  # its handshake read fails and the thread ends
+                victim.kill()  # its read fails at once and its thread ends
                 noisy_log("evict", f"evicted pending handshake from {victim.peer}")
             self.queue.append(client)
+            self.live += 1
+            return True
 
-    def done(self, client):
+    def finish_read(self, client):
+        """Leave the queue; False if the client was evicted meanwhile."""
         with self.lock:
             try:
                 self.queue.remove(client)
+                return True
             except ValueError:
-                pass
+                return False
+
+    def release(self):
+        with self.lock:
+            self.live -= 1
 
 
 def close_quietly(conn):
@@ -599,15 +615,23 @@ def read_token_line(conn, token, timeout):
 
 def authenticate_then_attach(client, hub, pump, args, pending, attach_lock):
     try:
-        rest = read_token_line(client.conn, args.token, args.auth_timeout)
-        if rest is None:
+        _authenticate_then_attach(client, hub, pump, args, pending, attach_lock)
+    finally:
+        pending.release()
+
+
+def _authenticate_then_attach(client, hub, pump, args, pending, attach_lock):
+    rest = read_token_line(client.conn, args.token, args.auth_timeout)
+    still_pending = pending.finish_read(client)
+    if rest is None or not still_pending or client.dead:
+        if rest is None and still_pending:
             noisy_log("authfail", f"auth failed from {client.peer}; closing")
-            time.sleep(AUTH_FAIL_DELAY)  # slows online guessing
+        close_quietly(client.conn)
+        return
+    with attach_lock:  # one takeover/attach at a time
+        if client.dead:  # evicted/closed while waiting for the lock
             close_quietly(client.conn)
             return
-    finally:
-        pending.done(client)
-    with attach_lock:  # one takeover/attach at a time
         with hub.cond:
             old = hub.client
             if old is not None:
@@ -648,14 +672,18 @@ def accept_loop(srv, hub, pump, args):
                 continue
             start_session(hub, client, pump, args)
             continue
-        pending.add(client)
+        if not pending.add(client):
+            noisy_log("authcap", f"refused {peer}: too many handshakes in flight")
+            close_quietly(conn)
+            continue
         try:
             threading.Thread(target=authenticate_then_attach,
                              args=(client, hub, pump, args, pending,
                                    attach_lock),
                              daemon=True).start()
         except Exception as e:
-            pending.done(client)
+            pending.finish_read(client)
+            pending.release()
             log(f"could not authenticate {peer}: {e!r}")
             close_quietly(conn)
             time.sleep(0.5)

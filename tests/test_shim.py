@@ -78,6 +78,27 @@ class HubTest(unittest.TestCase):
         self.assertEqual(hub.dropped, 6)
 
 
+class PendingAuthTest(unittest.TestCase):
+    def mk(self, ip):
+        return shim_mod.Client(FakeConn(), (ip, 1))
+
+    def test_evicts_oldest_per_ip_and_caps_threads(self):
+        pa = shim_mod.PendingAuth()
+        first = self.mk("10.0.0.1")
+        self.assertTrue(pa.add(first))
+        for _ in range(shim_mod.MAX_PENDING_PER_IP):
+            self.assertTrue(pa.add(self.mk("10.0.0.1")))
+        self.assertTrue(first.dead)                 # evicted, still counted
+        self.assertFalse(pa.finish_read(first))     # can't proceed to attach
+        n = pa.live
+        while pa.live < shim_mod.MAX_AUTH_THREADS:
+            self.assertTrue(pa.add(self.mk(f"10.1.0.{pa.live}")))
+        self.assertFalse(pa.add(self.mk("10.2.0.1")))  # hard cap: refused
+        pa.release()
+        self.assertTrue(pa.add(self.mk("10.2.0.1")))
+        self.assertGreater(pa.live, n)
+
+
 class Shim:
     def __init__(self, *flags):
         self.proc = subprocess.Popen(

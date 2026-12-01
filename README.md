@@ -87,11 +87,11 @@ traffic:
   equal the file's contents (a mounted secret of 32 to 4096 bytes; surrounding
   whitespace is stripped; use random bytes). It is checked in constant time within
   `--auth-timeout` seconds (default 3), consumed, and never forwarded; nothing is
-  attached or replayed before it passes. A failed handshake waits 1 s before it is
-  closed. With a token, an authenticated client **takes over** from the attached
+  attached or replayed before it passes. With a token, an authenticated client **takes over** from the attached
   one, so a stuck or leaked connection cannot lock the orchestrator out. At most 16
   handshakes (4 per source address) are pending at once; a new connection evicts
-  the oldest pending one rather than being refused. The token is read once at
+  the oldest pending one rather than being refused, and handshake threads are
+  hard-capped at 32. The token is read once at
   start and never logged.
 - **Limits of the token.** It travels in cleartext, so it protects a private
   network path, not an open one (it is not TLS). The agent runs as the same user
@@ -100,8 +100,10 @@ traffic:
 - **Network isolation is still required.** Without `--token-file` the shim does not
   authenticate, and whoever attaches gets the live session and its replay buffer.
   Either way, restrict ingress to the port (for example with a NetworkPolicy that
-  admits only the orchestrator): unauthenticated connections can still churn the
-  handshake slots.
+  admits only the orchestrator). Handshake eviction stops a single source from
+  locking the orchestrator out, but many sources (or a shared NAT address) can
+  still churn the handshake slots; the orchestrator should send the token in its
+  first packet.
 - **Agent death ends the shim.** When the agent exits, the shim closes any client
   and exits with the agent's return code (128+N if killed by signal N), so the pod
   ends and the failure is visible.
