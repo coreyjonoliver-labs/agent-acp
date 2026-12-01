@@ -1,0 +1,32 @@
+# Run the shim's stdlib unittest suite on every pull request and on main.
+# Read-only: no packages, no secrets, no OIDC. Separate from build.yml, whose
+# path and ref are pinned by a downstream signature check.
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4
+        with:
+          persist-credentials: false
+
+      - name: Shim tests (system python3, stdlib only)
+        run: |
+          python3 --version
+          python3 -W error::ResourceWarning -m unittest discover -s tests -v
