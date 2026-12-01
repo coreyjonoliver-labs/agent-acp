@@ -40,6 +40,11 @@ Modes (pick at most one flag):
     return code (128+N if it was killed by signal N), so the pod ends and the
     death is detectable.
 
+In every mode SIGTERM/SIGINT are forwarded to the running agent (the shim is
+often PID 1, which otherwise ignores SIGTERM). --persistent then exits with the
+agent's return code as usual; the other modes exit 128+N. With no agent running
+the shim exits 128+N at once.
+
 It prints the bound port on its own stdout (one line); the agent's own stdout goes
 to the SOCKET, never to the shim's stdout.
 
@@ -51,6 +56,7 @@ Usage: acp_socket_shim.py [--host H] [--port N] [--serve-forever | --persistent]
 import argparse
 import os
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -64,8 +70,41 @@ def log(msg):
     print(f"[shim] {msg}", file=sys.stderr, flush=True)
 
 
-def serve_one(conn, agent_cmd):
+# --------------------------------------------------------------------------
+# Signals: the shim is often PID 1 in its container, and PID 1 ignores SIGTERM
+# unless it installs a handler. Forward SIGTERM/SIGINT to the running agent so a
+# pod deletion ends the agent promptly instead of waiting out the grace period.
+# --------------------------------------------------------------------------
+
+AGENTS = set()       # running agent processes
+TERMINATING = []     # [signum] once a terminating signal arrived
+
+
+def spawn_agent(agent_cmd):
     proc = subprocess.Popen(agent_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    AGENTS.add(proc)
+    if TERMINATING:  # the signal raced the spawn
+        proc.send_signal(TERMINATING[0])
+    return proc
+
+
+def on_terminate(signum, frame):
+    if not TERMINATING:
+        TERMINATING.append(signum)
+    procs = [p for p in list(AGENTS) if p.poll() is None]
+    if not procs:  # no agent to wait for (e.g. idle listener): exit now
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(128 + signum)
+    for p in procs:
+        try:
+            p.send_signal(signum)
+        except OSError:
+            pass
+
+
+def serve_one(conn, agent_cmd):
+    proc = spawn_agent(agent_cmd)
 
     def sock_to_agent():
         try:
@@ -98,6 +137,7 @@ def serve_one(conn, agent_cmd):
     t1.start()
     t2.start()
     rc = proc.wait()
+    AGENTS.discard(proc)
     t2.join(timeout=2)
     try:
         conn.shutdown(socket.SHUT_WR)
@@ -445,7 +485,7 @@ def accept_loop(srv, hub, pump, args):
 
 
 def run_persistent(srv, agent_cmd, args):
-    proc = subprocess.Popen(agent_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    proc = spawn_agent(agent_cmd)
     log(f"agent started pid={proc.pid}")
     hub = Hub(args.buffer_bytes)
     pump = StdinPump(proc, args.stdin_queue_bytes, args.send_timeout)
@@ -530,6 +570,9 @@ def main():
           f" persistent={args.persistent}", file=sys.stderr, flush=True)
     print(bound, flush=True)  # the one line on stdout: the bound port
 
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, on_terminate)
+
     if args.persistent:
         rc = run_persistent(srv, agent_cmd, args)
         sys.stdout.flush()
@@ -542,6 +585,8 @@ def main():
         print(f"[shim] client connected {peer}", file=sys.stderr, flush=True)
         rc = serve_one(conn, agent_cmd)
         print(f"[shim] connection closed, agent rc={rc}", file=sys.stderr, flush=True)
+        if TERMINATING:
+            sys.exit(128 + TERMINATING[0])
         if not args.serve_forever:
             break
     sys.exit(0)

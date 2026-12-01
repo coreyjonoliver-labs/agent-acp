@@ -315,6 +315,34 @@ class PersistentTest(unittest.TestCase):
         self.assertEqual(rc, 3)
 
 
+class SignalTest(unittest.TestCase):
+    """SIGTERM to the shim alone (not its process group) must end the agent."""
+
+    def term(self, shim):
+        shim.proc.send_signal(signal.SIGTERM)
+        return shim.finish(timeout=10)
+
+    def test_persistent_forwards_sigterm_and_exits_with_agent_rc(self):
+        shim = Shim("--persistent")
+        a, _ = shim.attach()
+        self.assertEqual(exchange(a, "hi"), "1 hi")
+        rc, err = self.term(shim)
+        self.assertEqual(rc, 128 + signal.SIGTERM)  # agent died of SIGTERM
+
+    def test_serve_forever_sigterm_with_active_connection(self):
+        shim = Shim("--serve-forever")
+        s = shim.connect()
+        self.assertEqual(exchange(s, "x"), "1 x")
+        rc, _ = self.term(shim)
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+
+    def test_idle_listener_exits_on_sigterm(self):
+        shim = Shim("--serve-forever")
+        time.sleep(0.2)
+        rc, _ = self.term(shim)
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+
+
 class LegacyModesTest(unittest.TestCase):
     def test_serve_forever_spawns_fresh_agent_per_connection(self):
         shim = Shim("--serve-forever")
