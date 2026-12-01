@@ -48,11 +48,13 @@ python3 /opt/acp/acp_socket_shim.py --host 0.0.0.0 --port 8089 --serve-forever -
 ## Persistent mode
 
 ```
-python3 /opt/acp/acp_socket_shim.py --host 0.0.0.0 --port 8089 --persistent -- agent-acp
+python3 /opt/acp/acp_socket_shim.py --host 0.0.0.0 --port 8089 --persistent \
+  --token-file /run/secrets/shim-token -- agent-acp
 ```
 
-- **One client at a time.** A second concurrent connection is closed immediately
-  (logged on stderr); it never takes over from the attached client.
+- **One client at a time.** Without `--token-file`, a second concurrent connection
+  is closed immediately (logged on stderr) and never takes over. With a token, see
+  below.
 - **Detach keeps the agent.** When the client disconnects, the agent keeps running
   and the next client continues the same process.
 - **Output while detached is buffered, bounded, and replayed.** Agent output with
@@ -73,18 +75,18 @@ python3 /opt/acp/acp_socket_shim.py --host 0.0.0.0 --port 8089 --persistent -- a
   detached, are delivered to whichever client attaches next, so a client should
   ignore response ids it did not issue. If the replay buffer overflows, dropped
   lines can include such messages; size `--buffer-bytes` accordingly.
-- **Network isolation is required.** The shim does not authenticate clients, and
-  in this mode whoever attaches gets the live session and its replay buffer.
-  Restrict ingress to the port (for example with a NetworkPolicy that admits only
-  the orchestrator).
-- **No partial frames.** Client bytes reach the agent only up to the last newline;
-  a partial line left when a client drops is discarded, so it cannot corrupt the
-  next client's first message. The shim only looks for newline bytes (the ndjson
-  frame boundary) and never parses the JSON. A single line over
-  `--max-line-bytes` (default 64 MiB) disconnects the client. Whole lines wait in
-  a bounded queue (`--stdin-queue-bytes`, default 1 MiB) for the agent's stdin; if
-  the agent makes no stdin progress for `--send-timeout`, the client is
-  disconnected so a non-reading agent can never pin the client slot.
+- **Authenticate with `--token-file` (recommended).** The client's first line must
+  equal the file's contents (a mounted secret; surrounding whitespace is stripped;
+  use at least 32 random bytes). It is checked in constant time within
+  `--auth-timeout` seconds (default 10), consumed, and never forwarded; nothing is
+  attached or replayed before it passes. With a token, an authenticated client
+  **takes over** from the attached one, so a stuck or leaked connection cannot
+  lock the orchestrator out. The token is read once at start and never logged.
+- **Network isolation is still required.** Without `--token-file` the shim does not
+  authenticate, and whoever attaches gets the live session and its replay buffer.
+  Either way, restrict ingress to the port (for example with a NetworkPolicy that
+  admits only the orchestrator): unauthenticated connections can still occupy the
+  16 handshake slots.
 - **Agent death ends the shim.** When the agent exits, the shim closes any client
   and exits with the agent's return code (128+N if killed by signal N), so the pod
   ends and the failure is visible.

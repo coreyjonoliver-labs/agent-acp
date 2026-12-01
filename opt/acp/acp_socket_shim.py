@@ -36,6 +36,14 @@ Modes (pick at most one flag):
     writer thread, so an agent that stops reading its stdin applies TCP
     backpressure to the client; if it makes no stdin progress for
     --send-timeout the client is disconnected, so it never pins the slot.
+  * --token-file F: the client's first line must equal F's contents (compared in
+    constant time, within --auth-timeout seconds) before it can attach or see
+    any replayed output; the line is consumed, never forwarded. A failed or
+    slow handshake is closed. With a token, an AUTHENTICATED client may take
+    over from the attached one (which is disconnected), so a stuck or leaked
+    connection can't lock the orchestrator out. Without --token-file the shim
+    does not authenticate and never allows takeover: keep its port reachable
+    only by the orchestrator.
   * When the agent exits, the shim closes any client and exits with the agent's
     return code (128+N if it was killed by signal N), so the pod ends and the
     death is detectable.
@@ -51,9 +59,11 @@ to the SOCKET, never to the shim's stdout.
 Usage: acp_socket_shim.py [--host H] [--port N] [--serve-forever | --persistent]
                           [--buffer-bytes N] [--max-line-bytes N]
                           [--stdin-queue-bytes N] [--send-timeout S]
+                          [--token-file F] [--auth-timeout S]
                           -- <agent cmd...>
 """
 import argparse
+import hmac
 import os
 import select
 import signal
@@ -174,6 +184,8 @@ class Client:
         self.conn = conn
         self.peer = peer
         self.dead = False
+        self.initial = b""                  # bytes read past the token line
+        self.detached = threading.Event()   # set once the slot is released
 
     def kill(self):
         self.dead = True
@@ -403,9 +415,13 @@ class StdinPump:
 def client_reader(client, pump, max_line):
     """Forward whole lines only; hold back and discard a trailing partial line."""
     pending = bytearray()
+    first = client.initial
     try:
         while True:
-            b = client.conn.recv(CHUNK)
+            if first:
+                b, first = first, b""
+            else:
+                b = client.conn.recv(CHUNK)
             if not b:
                 break
             base = len(pending)
@@ -458,10 +474,94 @@ def serve_client(hub, client, pump, args):
             client.conn.close()
         except OSError:
             pass
+        client.detached.set()
         log(f"client {client.peer} detached; agent keeps running")
 
 
+MAX_PENDING_AUTH = 16   # concurrent unauthenticated connections (one thread each)
+TAKEOVER_WAIT = 5.0     # seconds to wait for a replaced client to let go
+
+
+def close_quietly(conn):
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def start_session(hub, client, pump, args):
+    """Serve an already-attached client; release the slot if that fails."""
+    try:
+        set_keepalive(client.conn)
+        log(f"client {client.peer} attached")
+        threading.Thread(target=serve_client,
+                         args=(hub, client, pump, args),
+                         daemon=True).start()
+    except Exception as e:  # e.g. can't start thread: release the slot
+        log(f"could not serve {client.peer}: {e!r}")
+        hub.detach(client)
+        close_quietly(client.conn)
+        client.detached.set()
+        time.sleep(0.5)
+
+
+def read_token_line(conn, token, timeout):
+    """Read the first line within `timeout` and compare it to the token in
+    constant time. Returns the bytes received after that line, or None."""
+    deadline = time.monotonic() + timeout
+    buf = b""
+    try:
+        while b"\n" not in buf:
+            if len(buf) > len(token) + 2:  # longer than "<token>\r\n": wrong
+                return None
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            conn.settimeout(left)
+            b = conn.recv(4096)
+            if not b:
+                return None
+            buf += b
+        conn.settimeout(None)
+    except OSError:
+        return None
+    line, _, rest = buf.partition(b"\n")
+    if line.endswith(b"\r"):
+        line = line[:-1]
+    return rest if hmac.compare_digest(line, token) else None
+
+
+def authenticate_then_attach(client, hub, pump, args, auth_slots, attach_lock):
+    try:
+        rest = read_token_line(client.conn, args.token, args.auth_timeout)
+    finally:
+        auth_slots.release()
+    if rest is None:
+        log(f"auth failed from {client.peer}; closing")
+        close_quietly(client.conn)
+        return
+    with attach_lock:  # one takeover/attach at a time
+        with hub.cond:
+            old = hub.client
+            if old is not None:
+                log(f"takeover: {client.peer} (authenticated) replaces {old.peer}")
+                old.kill()
+                hub.cond.notify_all()
+        if old is not None and not old.detached.wait(TAKEOVER_WAIT):
+            log(f"refused {client.peer}: {old.peer} did not let go in time")
+            close_quietly(client.conn)
+            return
+        if not hub.attach(client):
+            log(f"refused {client.peer}: agent is gone or slot busy")
+            close_quietly(client.conn)
+            return
+        client.initial = rest
+        start_session(hub, client, pump, args)
+
+
 def accept_loop(srv, hub, pump, args):
+    auth_slots = threading.BoundedSemaphore(MAX_PENDING_AUTH)
+    attach_lock = threading.Lock()
     while True:
         try:
             conn, peer = srv.accept()
@@ -473,26 +573,26 @@ def accept_loop(srv, hub, pump, args):
             time.sleep(0.5)
             continue
         client = Client(conn, peer)
-        if not hub.attach(client):
-            log(f"refused {peer}: a client is already attached")
-            try:
-                conn.close()
-            except OSError:
-                pass
+        if args.token is None:
+            if not hub.attach(client):
+                log(f"refused {peer}: a client is already attached")
+                close_quietly(conn)
+                continue
+            start_session(hub, client, pump, args)
+            continue
+        if not auth_slots.acquire(blocking=False):
+            log(f"refused {peer}: too many connections awaiting auth")
+            close_quietly(conn)
             continue
         try:
-            set_keepalive(conn)
-            log(f"client {peer} attached")
-            threading.Thread(target=serve_client,
-                             args=(hub, client, pump, args),
+            threading.Thread(target=authenticate_then_attach,
+                             args=(client, hub, pump, args, auth_slots,
+                                   attach_lock),
                              daemon=True).start()
-        except Exception as e:  # e.g. can't start thread: release the slot
-            log(f"could not serve {peer}: {e!r}")
-            hub.detach(client)
-            try:
-                conn.close()
-            except OSError:
-                pass
+        except Exception as e:
+            auth_slots.release()
+            log(f"could not authenticate {peer}: {e!r}")
+            close_quietly(conn)
             time.sleep(0.5)
 
 
@@ -534,6 +634,19 @@ def run_persistent(srv, agent_cmd, args):
     return 128 - rc if rc < 0 else rc
 
 
+def load_token(path):
+    """The shared secret: the file's contents with surrounding whitespace
+    stripped (a mounted secret often ends in a newline). Read once at start."""
+    try:
+        with open(path, "rb") as f:
+            tok = f.read(4097).strip()
+    except OSError as e:
+        sys.exit(f"[shim] cannot read --token-file: {e.strerror}")
+    if not tok or len(tok) > 4096 or b"\n" in tok or b"\r" in tok:
+        sys.exit("[shim] --token-file must hold one non-empty line of <= 4096 bytes")
+    return tok
+
+
 def positive_int(s):
     v = int(s)
     if v <= 0:
@@ -566,8 +679,17 @@ def main():
                     help="--persistent: seconds without progress (to the client, "
                          "or into the agent's stdin) before a client is "
                          "disconnected")
+    ap.add_argument("--token-file",
+                    help="--persistent: require the client's first line to be "
+                         "this file's contents; an authenticated client may "
+                         "take over from the attached one")
+    ap.add_argument("--auth-timeout", type=positive_float, default=10.0,
+                    help="--persistent: seconds to send the token line")
     ap.add_argument("agent", nargs=argparse.REMAINDER)
     args = ap.parse_args()
+    if args.token_file and not args.persistent:
+        ap.error("--token-file requires --persistent")
+    args.token = load_token(args.token_file) if args.token_file else None
     agent_cmd = args.agent[1:] if args.agent and args.agent[0] == "--" else args.agent
     if not agent_cmd:
         print("[shim] no agent command given", file=sys.stderr)

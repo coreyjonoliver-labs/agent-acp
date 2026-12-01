@@ -116,6 +116,8 @@ class Shim:
             time.sleep(0.05)
 
     def finish(self, timeout=10):
+        if self.proc.stderr.closed:
+            return self.proc.returncode, ""
         try:
             rc = self.proc.wait(timeout=timeout)
         finally:
@@ -313,6 +315,73 @@ class PersistentTest(unittest.TestCase):
         rc, _ = shim.finish()
         self.shim = None
         self.assertEqual(rc, 3)
+
+
+class TokenAuthTest(unittest.TestCase):
+    TOKEN = b"s3cret-token-value"
+
+    def setUp(self):
+        import tempfile
+        fd, self.token_path = tempfile.mkstemp()
+        with os.fdopen(fd, "wb") as f:
+            f.write(self.TOKEN + b"\n")  # trailing newline, like a mounted secret
+        self.shim = Shim("--persistent", "--token-file", self.token_path,
+                         "--auth-timeout", "1")
+
+    def tearDown(self):
+        self.shim.kill()
+        os.unlink(self.token_path)
+
+    def login(self, extra=b""):
+        s = self.shim.connect()
+        s.sendall(self.TOKEN + b"\n" + extra)
+        return s
+
+    def assert_closed(self, s):
+        try:
+            self.assertEqual(s.recv(100), b"")
+        except ConnectionResetError:
+            pass
+
+    def test_token_line_is_consumed_not_forwarded(self):
+        a = self.login()
+        self.assertEqual(exchange(a, "hi"), "1 hi")
+
+    def test_token_and_first_message_in_one_packet(self):
+        a = self.login(b"hi\n")
+        self.assertEqual(read_lines(a, 1), ["1 hi"])
+
+    def test_wrong_token_is_closed_without_replay(self):
+        a = self.login()
+        a.sendall(b"later x\n")  # output lands in the replay buffer
+        a.close()
+        time.sleep(1.0)
+        bad = self.shim.connect()
+        bad.sendall(b"not-the-token\n")
+        self.assert_closed(bad)
+        good = self.login()
+        self.assertEqual(read_lines(good, 1), ["1 x"])  # replay was kept for it
+
+    def test_missing_token_times_out(self):
+        s = self.shim.connect()
+        start = time.monotonic()
+        self.assert_closed(s)
+        self.assertLess(time.monotonic() - start, 4)
+
+    def test_authenticated_client_takes_over(self):
+        a = self.login()
+        self.assertEqual(exchange(a, "one"), "1 one")
+        b = self.login()
+        self.assertEqual(exchange(b, "two"), "2 two")  # same agent
+        self.assert_closed(a)
+        rc, err = self.shim.kill()
+        self.assertIn("takeover", err)
+        self.assertNotIn(self.TOKEN.decode(), err)  # never logged
+
+    def test_token_file_requires_persistent(self):
+        p = subprocess.run([sys.executable, SHIM, "--token-file", self.token_path,
+                            "--", *AGENT], capture_output=True)
+        self.assertEqual(p.returncode, 2)
 
 
 class SignalTest(unittest.TestCase):
