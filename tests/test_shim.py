@@ -318,7 +318,7 @@ class PersistentTest(unittest.TestCase):
 
 
 class TokenAuthTest(unittest.TestCase):
-    TOKEN = b"s3cret-token-value"
+    TOKEN = b"s3cret-token-value-0123456789abcdef"  # >= 32 bytes
 
     def setUp(self):
         import tempfile
@@ -353,14 +353,44 @@ class TokenAuthTest(unittest.TestCase):
 
     def test_wrong_token_is_closed_without_replay(self):
         a = self.login()
-        a.sendall(b"later x\n")  # output lands in the replay buffer
+        a.sendall(b"later x\n")  # reply lands in the replay buffer after a leaves
         a.close()
-        time.sleep(1.0)
         bad = self.shim.connect()
         bad.sendall(b"not-the-token\n")
-        self.assert_closed(bad)
+        self.assert_closed(bad)  # nothing replayed to it
         good = self.login()
-        self.assertEqual(read_lines(good, 1), ["1 x"])  # replay was kept for it
+        self.assertEqual(read_lines(good, 1), ["1 x"])  # replay kept for good
+
+    def test_leftover_bytes_keep_frame_integrity(self):
+        a = self.login(b"one\ntwo\nthr")
+        self.assertEqual(read_lines(a, 2), ["1 one", "2 two"])
+        a.sendall(b"ee\n")
+        self.assertEqual(read_lines(a, 1), ["3 three"])
+
+    def test_crlf_and_split_token(self):
+        s = self.shim.connect()
+        s.sendall(self.TOKEN[:5])
+        time.sleep(0.1)
+        s.sendall(self.TOKEN[5:] + b"\r")
+        time.sleep(0.1)
+        s.sendall(b"\nhi\n")
+        self.assertEqual(read_lines(s, 1), ["1 hi"])
+
+    def test_oversized_first_line_is_closed(self):
+        s = self.shim.connect()
+        try:
+            s.sendall(b"a" * 10000)
+        except OSError:
+            pass
+        self.assert_closed(s)
+
+    def test_silent_connections_cannot_lock_out_the_orchestrator(self):
+        silent = [self.shim.connect() for _ in range(20)]
+        time.sleep(0.2)
+        a = self.login()  # evicts the oldest pending handshake
+        self.assertEqual(exchange(a, "in"), "1 in")
+        for s in silent:
+            s.close()
 
     def test_missing_token_times_out(self):
         s = self.shim.connect()
@@ -377,6 +407,14 @@ class TokenAuthTest(unittest.TestCase):
         rc, err = self.shim.kill()
         self.assertIn("takeover", err)
         self.assertNotIn(self.TOKEN.decode(), err)  # never logged
+
+    def test_short_token_rejected(self):
+        with open(self.token_path, "wb") as f:
+            f.write(b"short\n")
+        p = subprocess.run([sys.executable, SHIM, "--persistent", "--token-file",
+                            self.token_path, "--", *AGENT], capture_output=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn(b"32", p.stderr)
 
     def test_token_file_requires_persistent(self):
         p = subprocess.run([sys.executable, SHIM, "--token-file", self.token_path,

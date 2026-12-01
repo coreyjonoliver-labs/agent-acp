@@ -52,6 +52,14 @@ python3 /opt/acp/acp_socket_shim.py --host 0.0.0.0 --port 8089 --persistent \
   --token-file /run/secrets/shim-token -- agent-acp
 ```
 
+The client then sends the token as its first line, followed by ordinary ACP
+traffic:
+
+```
+<token>\n
+{"jsonrpc":"2.0","id":0,"method":"initialize",...}\n
+```
+
 - **One client at a time.** Without `--token-file`, a second concurrent connection
   is closed immediately (logged on stderr) and never takes over. With a token, see
   below.
@@ -76,17 +84,24 @@ python3 /opt/acp/acp_socket_shim.py --host 0.0.0.0 --port 8089 --persistent \
   ignore response ids it did not issue. If the replay buffer overflows, dropped
   lines can include such messages; size `--buffer-bytes` accordingly.
 - **Authenticate with `--token-file` (recommended).** The client's first line must
-  equal the file's contents (a mounted secret; surrounding whitespace is stripped;
-  use at least 32 random bytes). It is checked in constant time within
-  `--auth-timeout` seconds (default 10), consumed, and never forwarded; nothing is
-  attached or replayed before it passes. With a token, an authenticated client
-  **takes over** from the attached one, so a stuck or leaked connection cannot
-  lock the orchestrator out. The token is read once at start and never logged.
+  equal the file's contents (a mounted secret of 32 to 4096 bytes; surrounding
+  whitespace is stripped; use random bytes). It is checked in constant time within
+  `--auth-timeout` seconds (default 3), consumed, and never forwarded; nothing is
+  attached or replayed before it passes. A failed handshake waits 1 s before it is
+  closed. With a token, an authenticated client **takes over** from the attached
+  one, so a stuck or leaked connection cannot lock the orchestrator out. At most 16
+  handshakes (4 per source address) are pending at once; a new connection evicts
+  the oldest pending one rather than being refused. The token is read once at
+  start and never logged.
+- **Limits of the token.** It travels in cleartext, so it protects a private
+  network path, not an open one (it is not TLS). The agent runs as the same user
+  and can read the token file, so treat a compromised agent as able to take over
+  its own session.
 - **Network isolation is still required.** Without `--token-file` the shim does not
   authenticate, and whoever attaches gets the live session and its replay buffer.
   Either way, restrict ingress to the port (for example with a NetworkPolicy that
-  admits only the orchestrator): unauthenticated connections can still occupy the
-  16 handshake slots.
+  admits only the orchestrator): unauthenticated connections can still churn the
+  handshake slots.
 - **Agent death ends the shim.** When the agent exits, the shim closes any client
   and exits with the agent's return code (128+N if killed by signal N), so the pod
   ends and the failure is visible.
