@@ -428,11 +428,20 @@ def accept_loop(srv, hub, pump, args):
             except OSError:
                 pass
             continue
-        set_keepalive(conn)
-        log(f"client {peer} attached")
-        threading.Thread(target=serve_client,
-                         args=(hub, client, pump, args),
-                         daemon=True).start()
+        try:
+            set_keepalive(conn)
+            log(f"client {peer} attached")
+            threading.Thread(target=serve_client,
+                             args=(hub, client, pump, args),
+                             daemon=True).start()
+        except Exception as e:  # e.g. can't start thread: release the slot
+            log(f"could not serve {peer}: {e!r}")
+            hub.detach(client)
+            try:
+                conn.close()
+            except OSError:
+                pass
+            time.sleep(0.5)
 
 
 def run_persistent(srv, agent_cmd, args):
