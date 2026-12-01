@@ -58,11 +58,28 @@ python3 /opt/acp/acp_socket_shim.py --host 0.0.0.0 --port 8089 --persistent -- a
   drained into this buffer, so a slow or stuck client can never block the agent: a
   client that makes no send progress for `--send-timeout` seconds (default 30), or
   falls a full buffer behind, is disconnected and can reconnect.
+- **Delivery is at-most-once per byte.** Bytes handed to a client's socket are not
+  replayed to the next client, so output in flight when a connection breaks can be
+  lost. A client that half-closes (`shutdown(SHUT_WR)`) counts as detached; its
+  pending replies go to the replay buffer. A peer that vanishes without closing is
+  detected by TCP keepalive, and until then a reconnect is refused.
+- **The stream belongs to the session, not the connection.** Replies to an earlier
+  client's requests, and agent requests (such as permission prompts) issued while
+  detached, are delivered to whichever client attaches next, so a client should
+  ignore response ids it did not issue. If the replay buffer overflows, dropped
+  lines can include such messages; size `--buffer-bytes` accordingly.
+- **Network isolation is required.** The shim does not authenticate clients, and
+  in this mode whoever attaches gets the live session and its replay buffer.
+  Restrict ingress to the port (for example with a NetworkPolicy that admits only
+  the orchestrator).
 - **No partial frames.** Client bytes reach the agent only up to the last newline;
   a partial line left when a client drops is discarded, so it cannot corrupt the
   next client's first message. The shim only looks for newline bytes (the ndjson
   frame boundary) and never parses the JSON. A single line over
-  `--max-line-bytes` (default 64 MiB) disconnects the client.
+  `--max-line-bytes` (default 64 MiB) disconnects the client. Whole lines wait in
+  a bounded queue (`--stdin-queue-bytes`, default 1 MiB) for the agent's stdin; if
+  the agent makes no stdin progress for `--send-timeout`, the client is
+  disconnected so a non-reading agent can never pin the client slot.
 - **Agent death ends the shim.** When the agent exits, the shim closes any client
   and exits with the agent's return code (128+N if killed by signal N), so the pod
   ends and the failure is visible.

@@ -1,9 +1,11 @@
 """Tests for opt/acp/acp_socket_shim.py.  Run:  python3 -m unittest discover -s tests -v"""
 import os
+import signal
 import socket
 import subprocess
 import sys
 import time
+import importlib.util
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -11,11 +13,77 @@ SHIM = os.path.join(HERE, "..", "opt", "acp", "acp_socket_shim.py")
 AGENT = [sys.executable, os.path.join(HERE, "fake_agent.py")]
 
 
+_spec = importlib.util.spec_from_file_location("acp_socket_shim", SHIM)
+shim_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(shim_mod)
+
+
+class FakeConn:
+    def shutdown(self, how):
+        pass
+
+
+class HubTest(unittest.TestCase):
+    """Deterministic checks of the replay buffer's alignment rules."""
+
+    def client(self, hub):
+        c = shim_mod.Client(FakeConn(), "test")
+        self.assertTrue(hub.attach(c))
+        return c
+
+    def test_detach_mid_line_drops_rest_of_that_line(self):
+        hub = shim_mod.Hub(1024)
+        c = self.client(hub)
+        hub.append(b"aaa\nbbbb")
+        pos, data = hub.take(c)
+        hub.sent(pos, data, 6)  # client got "aaa\nbb"
+        hub.detach(c)
+        self.assertEqual(bytes(hub.buf), b"")
+        hub.append(b"bb\nccc\n")  # the line's tail arrives later
+        self.assertEqual(bytes(hub.buf), b"ccc\n")
+
+    def test_detach_mid_line_with_tail_already_buffered(self):
+        hub = shim_mod.Hub(1024)
+        c = self.client(hub)
+        hub.append(b"x1\nx2-long\nx3\n")
+        pos, data = hub.take(c)
+        hub.sent(pos, data, 5)  # "x1\nx2"
+        hub.detach(c)
+        self.assertEqual(bytes(hub.buf), b"x3\n")
+
+    def test_overflow_while_chunk_in_flight(self):
+        hub = shim_mod.Hub(10)
+        c = self.client(hub)
+        hub.append(b"11\n22\n33\n")
+        pos, data = hub.take(c)
+        hub.append(b"44\n55\n")  # overflow drops "11\n22\n" mid-send
+        self.assertTrue(c.dead)  # a client a full buffer behind is dropped
+        self.assertEqual(bytes(hub.buf), b"33\n44\n55\n")
+        hub.sent(pos, data, len(data))
+        self.assertEqual(bytes(hub.buf), b"44\n55\n")
+        hub.detach(c)
+        self.assertEqual(bytes(hub.buf), b"44\n55\n")  # already aligned
+
+    def test_line_longer_than_buffer_is_skipped_whole(self):
+        hub = shim_mod.Hub(5)
+        hub.append(b"abcdefgh")
+        self.assertEqual(bytes(hub.buf), b"")
+        hub.append(b"ij\nk\n")
+        self.assertEqual(bytes(hub.buf), b"k\n")
+
+    def test_overflow_keeps_newest_whole_lines(self):
+        hub = shim_mod.Hub(8)
+        hub.append(b"l1\nl2\nl3\nl4\n")
+        self.assertEqual(bytes(hub.buf), b"l3\nl4\n")
+        self.assertEqual(hub.dropped, 6)
+
+
 class Shim:
     def __init__(self, *flags):
         self.proc = subprocess.Popen(
             [sys.executable, SHIM, *flags, "--", *AGENT],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True)  # so kill() reaches the agent too
         self.socks = []
         self.port = int(self.proc.stdout.readline())
 
@@ -51,9 +119,8 @@ class Shim:
         try:
             rc = self.proc.wait(timeout=timeout)
         finally:
-            if self.proc.poll() is None:
-                self.proc.kill()
-                self.proc.wait()
+            self._killpg()
+            self.proc.wait()
         for s in self.socks:
             s.close()
         err = self.proc.stderr.read().decode()
@@ -61,9 +128,14 @@ class Shim:
         self.proc.stderr.close()
         return rc, err
 
+    def _killpg(self):
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
     def kill(self):
-        if self.proc.poll() is None:
-            self.proc.kill()
+        self._killpg()
         return self.finish()
 
 
@@ -181,6 +253,21 @@ class PersistentTest(unittest.TestCase):
         for ln in buf.decode().splitlines():
             self.assertRegex(ln, r"^(burst \d+|2 alive)$")  # only whole lines
 
+    def test_agent_not_reading_stdin_does_not_hold_the_slot(self):
+        shim = self.start("--stdin-queue-bytes", "65536", "--send-timeout", "1")
+        a, _ = shim.attach()
+        a.sendall(b"deaf\n")
+        line = b"x" * 1000 + b"\n"
+        a.settimeout(1)
+        try:
+            for _ in range(2000):  # ~2 MB: fills pipe + queue + socket buffers
+                a.sendall(line)
+        except (socket.timeout, OSError):
+            pass
+        a.close()
+        b, _ = shim.attach(deadline=10)  # must not be refused forever
+        b.close()
+
     def test_partial_line_on_drop_is_discarded(self):
         shim = self.start()
         a, _ = shim.attach()
@@ -199,6 +286,24 @@ class PersistentTest(unittest.TestCase):
         rc, _ = shim.finish()
         self.shim = None
         self.assertEqual(rc, 7)
+
+    def test_agent_last_output_reaches_client_on_exit(self):
+        shim = self.start()
+        a, _ = shim.attach()
+        a.sendall(b"burst 3\nexit 5\n")
+        lines = read_lines(a, 4)
+        self.assertEqual(lines, ["burst 0", "burst 1", "burst 2"])  # then EOF
+        rc, _ = shim.finish()
+        self.shim = None
+        self.assertEqual(rc, 5)
+
+    def test_oversized_partial_line_disconnects_client(self):
+        shim = self.start("--max-line-bytes", "1000")
+        a, _ = shim.attach()
+        a.sendall(b"z" * 2000)
+        self.assertEqual(a.recv(100), b"")  # dropped, nothing forwarded
+        b, _ = shim.attach()
+        self.assertEqual(exchange(b, "ok"), "1 ok")
 
     def test_agent_exit_while_detached(self):
         shim = self.start()

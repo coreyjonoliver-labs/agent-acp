@@ -7,6 +7,7 @@ reconnect) and acts on the line:
   exit N     -> exit with return code N
   later X    -> reply "<n> X" after 0.5 s (lets the client detach first)
   burst K    -> write K lines "burst <i>" at once
+  deaf       -> stop reading stdin for good (sleeps until killed)
   anything   -> reply "<n> <line>"
 """
 import sys
@@ -20,6 +21,9 @@ for raw in sys.stdin.buffer:
     cmd, _, arg = line.partition(" ")
     if cmd == "exit":
         sys.exit(int(arg))
+    if cmd == "deaf":
+        while True:
+            time.sleep(60)
     if cmd == "later":
         time.sleep(0.5)
         out.write(f"{n} {arg}\n".encode())

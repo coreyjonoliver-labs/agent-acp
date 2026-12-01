@@ -31,7 +31,11 @@ Modes (pick at most one flag):
     partial line is held back and DISCARDED if the client drops mid-line, so it
     can never corrupt the next client's first message. The shim looks only at
     newline bytes (the ndjson frame boundary); it still never parses the JSON. A
-    partial line longer than --max-line-bytes disconnects the client.
+    partial line longer than --max-line-bytes disconnects the client. Whole
+    lines go through a bounded queue (--stdin-queue-bytes) drained by one
+    writer thread, so an agent that stops reading its stdin applies TCP
+    backpressure to the client; if it makes no stdin progress for
+    --send-timeout the client is disconnected, so it never pins the slot.
   * When the agent exits, the shim closes any client and exits with the agent's
     return code (128+N if it was killed by signal N), so the pod ends and the
     death is detectable.
@@ -41,7 +45,8 @@ to the SOCKET, never to the shim's stdout.
 
 Usage: acp_socket_shim.py [--host H] [--port N] [--serve-forever | --persistent]
                           [--buffer-bytes N] [--max-line-bytes N]
-                          [--send-timeout S] -- <agent cmd...>
+                          [--stdin-queue-bytes N] [--send-timeout S]
+                          -- <agent cmd...>
 """
 import argparse
 import os
@@ -50,6 +55,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 CHUNK = 65536
 
@@ -242,12 +248,14 @@ def send_with_progress_timeout(conn, data, timeout):
     """Send data; return bytes sent. Stops early if no progress for `timeout`
     seconds or on a socket error (never blocks indefinitely)."""
     n = 0
+    poller = select.poll()  # not select(): no FD_SETSIZE limit
+    poller.register(conn, select.POLLOUT)
     while n < len(data):
         try:
-            _, w, _ = select.select([], [conn], [], timeout)
+            ready = poller.poll(timeout * 1000)
         except (OSError, ValueError):
             return n
-        if not w:
+        if not ready:
             return n
         try:
             n += conn.send(data[n:], socket.MSG_DONTWAIT)
@@ -274,7 +282,73 @@ def client_writer(hub, client, send_timeout):
             return
 
 
-def client_reader(client, proc, stdin_lock, max_line):
+class StdinPump:
+    """The only writer of the agent's stdin. Client readers hand it WHOLE lines;
+    a thread here does the (possibly blocking) pipe writes, so a client handler
+    never blocks on the pipe and can always be torn down. Bounded: `put` waits
+    while more than `cap` bytes are queued (one item is always accepted)."""
+
+    def __init__(self, proc, cap, stall_timeout):
+        self.proc = proc
+        self.cap = cap
+        self.stall_timeout = stall_timeout
+        self.writes = 0  # completed pipe writes: the progress signal
+        self.cond = threading.Condition()
+        self.items = []
+        self.size = 0
+        self.broken = False
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def put(self, data, client):
+        """Queue data; False if the client died, the pipe broke, or the agent
+        made no stdin progress for stall_timeout (the client is then dropped:
+        a peer's EOF sits behind unread data, so it can't be seen while we
+        wait, and the slot must not stay pinned)."""
+        with self.cond:
+            seen = self.writes
+            deadline = time.monotonic() + self.stall_timeout
+            while self.size and self.size + len(data) > self.cap:
+                if client.dead or self.broken:
+                    return False
+                if self.writes != seen:
+                    seen = self.writes
+                    deadline = time.monotonic() + self.stall_timeout
+                elif time.monotonic() >= deadline:
+                    log(f"agent stdin stalled {self.stall_timeout}s; "
+                        f"disconnecting client {client.peer}")
+                    return False
+                self.cond.wait(0.2)
+            if client.dead or self.broken:
+                return False
+            self.items.append(data)
+            self.size += len(data)
+            self.cond.notify_all()
+            return True
+
+    def _run(self):
+        while True:
+            with self.cond:
+                while not self.items:
+                    self.cond.wait()
+                data = self.items.pop(0)
+            try:
+                self.proc.stdin.write(data)
+                self.proc.stdin.flush()
+            except (OSError, ValueError) as e:
+                log(f"agent stdin write failed: {e}")
+                with self.cond:
+                    self.broken = True
+                    self.items.clear()
+                    self.size = 0
+                    self.cond.notify_all()
+                return
+            with self.cond:
+                self.size -= len(data)
+                self.writes += 1
+                self.cond.notify_all()
+
+
+def client_reader(client, pump, max_line):
     """Forward whole lines only; hold back and discard a trailing partial line."""
     pending = bytearray()
     try:
@@ -287,9 +361,8 @@ def client_reader(client, proc, stdin_lock, max_line):
             i = b.rfind(b"\n")
             if i >= 0:
                 cut = base + i + 1
-                with stdin_lock:
-                    proc.stdin.write(pending[:cut])
-                    proc.stdin.flush()
+                if not pump.put(bytes(pending[:cut]), client):
+                    break
                 del pending[:cut]
             if len(pending) > max_line:
                 log(f"client {client.peer} sent a line over {max_line} bytes; "
@@ -301,30 +374,52 @@ def client_reader(client, proc, stdin_lock, max_line):
         log(f"discarded {len(pending)}-byte partial line from {client.peer}")
 
 
-def serve_client(hub, client, proc, stdin_lock, args):
+def set_keepalive(conn):
+    """Detect a peer that vanished without FIN/RST, so it can't hold the slot."""
+    try:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, val in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10),
+                          ("TCP_KEEPCNT", 3), ("TCP_USER_TIMEOUT", 60000)):
+            opt = getattr(socket, name, None)
+            if opt is not None:
+                conn.setsockopt(socket.IPPROTO_TCP, opt, val)
+    except OSError as e:
+        log(f"could not enable keepalive: {e}")
+
+
+def serve_client(hub, client, pump, args):
     writer = threading.Thread(target=client_writer,
                               args=(hub, client, args.send_timeout), daemon=True)
-    writer.start()
-    client_reader(client, proc, stdin_lock, args.max_line_bytes)
-    with hub.cond:
-        client.kill()
-        hub.cond.notify_all()
-    writer.join()
-    hub.detach(client)
     try:
-        client.conn.close()
-    except OSError:
-        pass
-    log(f"client {client.peer} detached; agent keeps running")
+        writer.start()
+        client_reader(client, pump, args.max_line_bytes)
+    except BaseException as e:  # never leave the single slot held
+        log(f"client {client.peer} handler failed: {e!r}")
+    finally:
+        with hub.cond:
+            client.kill()
+            hub.cond.notify_all()
+        if writer.is_alive():
+            writer.join()
+        hub.detach(client)
+        try:
+            client.conn.close()
+        except OSError:
+            pass
+        log(f"client {client.peer} detached; agent keeps running")
 
 
-def accept_loop(srv, hub, proc, stdin_lock, args):
+def accept_loop(srv, hub, pump, args):
     while True:
         try:
             conn, peer = srv.accept()
         except OSError as e:
-            log(f"accept failed: {e}")
-            return
+            if srv.fileno() == -1:
+                return
+            # e.g. EMFILE/ENOBUFS: transient; never leave the agent unreachable.
+            log(f"accept failed: {e}; retrying")
+            time.sleep(0.5)
+            continue
         client = Client(conn, peer)
         if not hub.attach(client):
             log(f"refused {peer}: a client is already attached")
@@ -333,9 +428,10 @@ def accept_loop(srv, hub, proc, stdin_lock, args):
             except OSError:
                 pass
             continue
+        set_keepalive(conn)
         log(f"client {peer} attached")
         threading.Thread(target=serve_client,
-                         args=(hub, client, proc, stdin_lock, args),
+                         args=(hub, client, pump, args),
                          daemon=True).start()
 
 
@@ -343,7 +439,7 @@ def run_persistent(srv, agent_cmd, args):
     proc = subprocess.Popen(agent_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     log(f"agent started pid={proc.pid}")
     hub = Hub(args.buffer_bytes)
-    stdin_lock = threading.Lock()
+    pump = StdinPump(proc, args.stdin_queue_bytes, args.send_timeout)
 
     def agent_reader():
         try:
@@ -358,7 +454,7 @@ def run_persistent(srv, agent_cmd, args):
 
     reader = threading.Thread(target=agent_reader, daemon=True)
     reader.start()
-    threading.Thread(target=accept_loop, args=(srv, hub, proc, stdin_lock, args),
+    threading.Thread(target=accept_loop, args=(srv, hub, pump, args),
                      daemon=True).start()
 
     rc = proc.wait()
@@ -402,9 +498,13 @@ def main():
                     help="--persistent: replay buffer cap for agent output")
     ap.add_argument("--max-line-bytes", type=positive_int, default=64 * 1024 * 1024,
                     help="--persistent: longest client->agent line held back")
+    ap.add_argument("--stdin-queue-bytes", type=positive_int, default=1024 * 1024,
+                    help="--persistent: whole lines queued for the agent's stdin "
+                         "before the client is no longer read")
     ap.add_argument("--send-timeout", type=positive_float, default=30.0,
-                    help="--persistent: seconds without send progress before a "
-                         "client is disconnected")
+                    help="--persistent: seconds without progress (to the client, "
+                         "or into the agent's stdin) before a client is "
+                         "disconnected")
     ap.add_argument("agent", nargs=argparse.REMAINDER)
     args = ap.parse_args()
     agent_cmd = args.agent[1:] if args.agent and args.agent[0] == "--" else args.agent
