@@ -37,6 +37,11 @@ python3 /opt/acp/acp_socket_shim.py --host 0.0.0.0 --port 8089 --serve-forever -
   without losing the conversation: an ACP `sessionId` from an earlier connection
   stays valid. See [Persistent mode](#persistent-mode).
 - With neither flag, the shim serves one connection and exits.
+- `SIGTERM`/`SIGINT` are forwarded to the running agent. The shim is often the
+  container's PID 1, which would otherwise ignore `SIGTERM`, so a pod deletion
+  would wait out its whole grace period. `--persistent` then exits with the
+  agent's return code; the other modes exit `128+N`; an idle listener exits
+  `128+N` at once.
 - The agent authenticates from its runtime environment (e.g. `CLAUDE_CODE_OAUTH_TOKEN`
   or `ANTHROPIC_API_KEY`), injected by the consumer — **never baked into the image**.
 
