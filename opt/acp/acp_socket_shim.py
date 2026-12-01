@@ -77,24 +77,36 @@ def log(msg):
 # --------------------------------------------------------------------------
 
 AGENTS = set()       # running agent processes
+SPAWNING = [0]       # agents being spawned (a signal may land inside Popen)
 TERMINATING = []     # [signum] once a terminating signal arrived
 
 
 def spawn_agent(agent_cmd):
-    proc = subprocess.Popen(agent_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    AGENTS.add(proc)
-    if TERMINATING:  # the signal raced the spawn
+    SPAWNING[0] += 1
+    try:
+        proc = subprocess.Popen(agent_cmd, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE)
+        AGENTS.add(proc)
+    finally:
+        SPAWNING[0] -= 1
+    if TERMINATING:  # the signal landed while we were spawning: pass it on
         proc.send_signal(TERMINATING[0])
     return proc
 
 
 def on_terminate(signum, frame):
+    """Forward to the agent(s); the normal exit path then runs. Only the agent's
+    own pid is signalled: when the shim is PID 1, the PID-namespace teardown
+    (and the kubelet's SIGKILL after the grace period) ends everything else."""
     if not TERMINATING:
         TERMINATING.append(signum)
     procs = [p for p in list(AGENTS) if p.poll() is None]
-    if not procs:  # no agent to wait for (e.g. idle listener): exit now
-        sys.stdout.flush()
-        sys.stderr.flush()
+    if not procs and not SPAWNING[0]:  # nothing to wait for: exit now
+        for f in (sys.stdout, sys.stderr):
+            try:
+                f.flush()
+            except Exception:  # e.g. reentrant flush: exit code matters more
+                pass
         os._exit(128 + signum)
     for p in procs:
         try:
