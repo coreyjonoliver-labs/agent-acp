@@ -145,3 +145,32 @@ python3 -m unittest discover -s tests -v
 installs that agent's CLI and ACP bridge and symlinks it to `/usr/local/bin/agent-acp`
 — the launch command above is then identical, so the orchestrator needs no
 per-agent logic.
+
+## Session entrypoint (repo token for gh and git, revoked on exit)
+
+`/opt/acp/session_entry.py` is an optional wrapper for the unit's main process:
+
+```
+python3 /opt/acp/session_entry.py -- \
+  python3 /opt/acp/acp_socket_shim.py --host 0.0.0.0 --port 8089 --persistent -- agent-acp
+```
+
+When `GITHUB_TOKEN_FILE` names a readable file holding a GitHub App installation
+token, the wrapper:
+
+- offers it to the agent's tools: `GH_TOKEN` for the bundled `gh` CLI, and a git
+  credential helper for `https://github.com` that reads the file at use time
+  (the token is never written into git's config);
+- drops any inherited `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST` and `GIT_CONFIG_*`,
+  so the pod spec cannot smuggle in a different credential or git config;
+- forwards `SIGTERM`/`SIGINT` to the child and exits with its return code
+  (`128+N` if the child died of signal N);
+- when the child exits, makes one best-effort
+  `DELETE https://api.github.com/installation/token` so a copied token does not
+  outlive the session. A failure is logged as one status word and never changes
+  the exit code; the token is never logged.
+
+Without `GITHUB_TOKEN_FILE` it adds nothing and contacts nothing.
+
+The image also bundles the GitHub CLI (`gh`), installed from its release tarball
+and verified against the sha256 in that release's checksums file.
