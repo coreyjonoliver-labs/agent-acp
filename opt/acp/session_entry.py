@@ -12,6 +12,21 @@ makes ONE best-effort call to revoke the token:
 
 then exits with the child's return code (128+N if the child died of signal N).
 
+A unit is usually stopped with SIGTERM and then, after a grace period, SIGKILL.
+If the child is slow to exit, SIGKILL could land before the revoke runs, and the
+token would silently outlive the session. So once SIGTERM/SIGINT has arrived,
+the wrapper waits at most REVOKE_AFTER_SIGNAL seconds for the child, then
+revokes anyway (once if it succeeds; a failed attempt is retried when the child
+exits) and keeps waiting for the child. From SIGTERM to a finished revoke takes
+REVOKE_AFTER_SIGNAL plus the revoke itself, whose REVOKE_TIMEOUT bounds each
+socket operation (connect, handshake, read), not DNS resolution: the bound only
+stretches when the network is already failing, and then the revoke fails anyway.
+
+The wrapper is often the container's PID 1, which inherits orphaned processes;
+it reaps every exited process, not only its child, so orphans do not linger as
+zombies. On Linux, when it is not PID 1, it registers as a child subreaper so
+the same holds.
+
 While the child runs, a usable token is offered to the agent's tools: GH_TOKEN
 for the gh CLI and a git credential helper for https://github.com (see
 child_env). This adds nothing the agent could not already read from the file; it
@@ -30,11 +45,15 @@ import signal
 import ssl
 import subprocess
 import sys
+import time
 
 API_HOST = "api.github.com"       # a constant: no environment variable moves it
 REVOKE_PATH = "/installation/token"
 REVOKE_TIMEOUT = 5.0
+REVOKE_AFTER_SIGNAL = 5.0         # + REVOKE_TIMEOUT stays well inside a 30 s grace
+POLL_INTERVAL = 0.1
 MAX_TOKEN_BYTES = 4096
+PR_SET_CHILD_SUBREAPER = 36
 
 CHILD = [None]
 TERMINATING = []
@@ -135,6 +154,60 @@ GIT_HELPER = ('!f() { test "$1" = get || exit 0; '
               'printf "password=%s\\n" "$(cat "$GITHUB_TOKEN_FILE")"; }; f')
 
 
+def become_subreaper():
+    """On Linux, adopt orphaned descendants even when not PID 1. Best effort."""
+    if not sys.platform.startswith("linux") or os.getpid() == 1:
+        return
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def reap(child):
+    """Reap every exited process without blocking. Returns the child's raw
+    exit code (negative for a signal) if it was among them, else None."""
+    rc = None
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            # Nothing left to wait for. If that includes the child, its status
+            # was collected elsewhere; do not spin.
+            if rc is None and child.returncode is None:
+                log("child status lost")
+                rc = 255
+            return rc if rc is not None else child.returncode
+        if pid == 0:
+            # The child may already have been collected by Popen itself (the
+            # signal handler's poll()/send_signal() call waitpid on its pid), so
+            # trust its returncode rather than waiting on remaining orphans.
+            return rc if rc is not None else child.returncode
+        if pid == child.pid:
+            rc = os.waitstatus_to_exitcode(status)
+            child.returncode = rc
+
+
+def wait_child(child, token_path):
+    """Wait for the child, reaping orphans. If a termination signal arrived and
+    the child is still running REVOKE_AFTER_SIGNAL seconds later, revoke then.
+    Returns (raw exit code, status word of an early revoke or None)."""
+    signalled_at = None
+    early = None
+    while True:
+        rc = reap(child)
+        if rc is not None:
+            return rc, early
+        if TERMINATING and signalled_at is None:
+            signalled_at = time.monotonic()
+        if (early is None and signalled_at is not None
+                and time.monotonic() - signalled_at >= REVOKE_AFTER_SIGNAL):
+            early = revoke(token_path)
+            log(f"child still running {REVOKE_AFTER_SIGNAL:g}s after the signal; token {early}")
+        time.sleep(POLL_INTERVAL)
+
+
 def main(argv):
     cmd = argv[1:]
     if cmd and cmd[0] == "--":
@@ -144,6 +217,9 @@ def main(argv):
         return 2
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, on_signal)
+    become_subreaper()
+    token_path = os.environ.get("GITHUB_TOKEN_FILE")
+    early = None
     try:
         CHILD[0] = subprocess.Popen(cmd, env=child_env(os.environ))
     except OSError as e:
@@ -152,15 +228,13 @@ def main(argv):
     else:
         if TERMINATING:  # a signal landed before the child existed
             CHILD[0].send_signal(TERMINATING[0])
-        while True:
-            try:
-                rc = CHILD[0].wait()
-                break
-            except InterruptedError:
-                continue
+        rc, early = wait_child(CHILD[0], token_path)
         if rc < 0:
             rc = 128 - rc
-    log(f"child exited rc={rc}; token {revoke(os.environ.get('GITHUB_TOKEN_FILE'))}")
+    # Never revoke twice after a SUCCESSFUL revoke; a failed early attempt is
+    # retried here (a second DELETE on a revoked token is a harmless 401).
+    status = "already revoked" if early == "revoked" else revoke(token_path)
+    log(f"child exited rc={rc}; token {status}")
     return rc
 
 

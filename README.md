@@ -168,7 +168,17 @@ token, the wrapper:
 - when the child exits, makes one best-effort
   `DELETE https://api.github.com/installation/token` so a copied token does not
   outlive the session. A failure is logged as one status word and never changes
-  the exit code; the token is never logged.
+  the exit code; the token is never logged;
+- does not let a slow child delay that revoke past a termination grace period:
+  once `SIGTERM`/`SIGINT` has arrived, if the child is still running 5 s later
+  it revokes then and keeps waiting for the child (a successful revoke is never
+  repeated; a failed one is retried when the child exits). From the signal to a
+  finished revoke takes about 10 s on a working network (5 s plus the revoke's
+  5 s per-operation timeout), inside the common 30 s grace.
+
+It also reaps every exited process, not only its child, so orphaned processes do
+not pile up as zombies while it runs as the container's PID 1 (on Linux, when it
+is not PID 1, it registers as a child subreaper so the same holds).
 
 Without `GITHUB_TOKEN_FILE` it adds nothing and contacts nothing.
 
